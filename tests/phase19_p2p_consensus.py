@@ -53,7 +53,7 @@ class NodeProcess:
         all_ports: list[int],
         record_path: Path,
         round_timeout: float,
-        tls_paths: tuple[Path, Path, Path] | None = None,
+        tls_paths: tuple[Path, Path, Path, Path] | None = None,
     ) -> None:
         self.index = index
         self.port = port
@@ -64,7 +64,7 @@ class NodeProcess:
         self.record_path = record_path
         self.round_timeout = round_timeout
         self.tls_paths = tls_paths
-        self.tls_client = validator_contexts(*tls_paths)[1] if tls_paths else None
+        self.tls_client = validator_contexts(*tls_paths[:3])[1] if tls_paths else None
         self.proc: subprocess.Popen[str] | None = None
 
     def start(self) -> None:
@@ -100,8 +100,9 @@ class NodeProcess:
             if peer_port != self.port:
                 args += ["--peer", f"{HOST}:{peer_port}"]
         if self.tls_paths is not None:
-            ca, cert, key = self.tls_paths
-            args += ["--tls-ca", str(ca), "--tls-cert", str(cert), "--tls-key", str(key)]
+            ca, cert, key, policy = self.tls_paths
+            args += ["--tls-ca", str(ca), "--tls-cert", str(cert), "--tls-key", str(key),
+                     "--tls-peer-policy", str(policy)]
 
         self.proc = subprocess.Popen(
             args,

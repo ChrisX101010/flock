@@ -17,14 +17,35 @@ Add these flags to each node's existing invocation:
 --tls-ca /etc/flock/validator-ca.pem
 --tls-cert /etc/flock/node.pem
 --tls-key /etc/flock/node.key
+--tls-peer-policy /etc/flock/peer-policy.json
 ```
 
 Set `--host` to the interface used on the private network and restrict port
-access to validator hosts. All three flags are required together. A node uses
-its configured CA to verify client certificates and verifies both the peer CA
-and server name on outbound connections. TLS mode uses TLS for the status RPC
-as well. A client can call `status_call(..., tls_context=client_context)` with
-the client context from `validator_contexts`.
+access to validator hosts. Supply all four TLS flags together. A node verifies
+the peer CA in both directions and the server name on outbound connections.
+It checks each leaf certificate against the peer policy before accepting a
+request or sending a consensus message.
+
+| JSON field | Contents |
+| --- | --- |
+| `validators` | Every Ed25519 public key in the consensus set, as lowercase hex, mapped to zero, one or two distinct lowercase SHA-256 fingerprints of DER-encoded leaf certificates. |
+| `peers` | Every endpoint from this node's `--peer` flags, spelled as `HOST:PORT` and mapped to its validator's Ed25519 public key. |
+
+The node verifies at startup that its leaf certificate is assigned to its
+consensus key. Inbound TLS connections require a certificate assigned to a
+validator. Outbound connections require the certificate assigned to that
+endpoint. To check a status response with the same endpoint policy, call
+`status_call(..., tls_context=client_context, tls_policy=policy)`.
+
+Write the policy to a temporary file in the same directory and replace it
+atomically. Each new TLS connection reads the current policy. To rotate a
+leaf certificate, distribute both fingerprints, restart the affected node
+with the new certificate and key, then remove the old fingerprint. An empty
+list revokes a validator's transport access without changing its voting power.
+Coordinate policy rollout across peers. An invalid or unreadable policy
+rejects new connections. Revocation applies to new connections, and existing
+connections retain the socket timeout. CA rotation needs its own trust-store
+and certificate rollout.
 
 The listener admits at most 64 concurrent connection handlers, with a
 two-second socket timeout. The default-branch devnet may still use its existing
@@ -35,8 +56,8 @@ PYTHONPATH=. python3 tests/phase19_p2p_consensus.py
 PYTHONPATH=. python3 tests/phase20_peer_tls.py
 ```
 
-The CA grants transport access. The consensus validator set grants voting power
-through independent Ed25519 signatures. Any trusted transport credential can
-request status and forward valid signed messages. Certificate-to-validator
-binding, credential revocation and rotation, WAN fault tests, and sustained
-load tests are follow-up work before public-testnet readiness.
+The CA and peer policy jointly govern transport access. The consensus
+validator set grants voting power through independent Ed25519 signatures.
+Authorized validators can request status and relay signed messages. WAN fault
+tests, sustained load and multi-host certificate rollout exercises remain
+before public-testnet readiness.
