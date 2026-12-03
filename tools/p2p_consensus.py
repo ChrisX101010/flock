@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import struct
 import tempfile
 import threading
@@ -37,6 +38,7 @@ from tools.consensus import (
     verify_vote,
 )
 from tools.consensus_wire import decode_proposal, decode_qc, encode_proposal
+from tools.peer_tls import ValidatorPeerPolicy, connect_peer, require_local_peer, validator_contexts
 from tools.transport import recv_frame, send_frame
 
 P2P_DOMAIN = b"FLOCKP2P19"
@@ -540,6 +542,8 @@ class P2PConsensusNode:
         record_raw: bytes,
         peers: tuple[tuple[str, int], ...],
         round_timeout: float,
+        tls_context: ssl.SSLContext | None = None,
+        tls_policy: ValidatorPeerPolicy | None = None,
     ) -> None:
         if round_timeout <= 0:
             raise ValueError("round timeout must be positive")
@@ -551,6 +555,10 @@ class P2PConsensusNode:
         self.public_key = public_key_bytes(private_key.public_key())
         validators.power(self.public_key)
         self.peers = peers
+        self.tls_context = tls_context
+        self.tls_policy = tls_policy
+        if (tls_context is None) != (tls_policy is None):
+            raise ValueError("validator TLS requires both a context and peer policy")
         self.round_timeout = round_timeout
         self.store = ActionStore(data_dir / "action-store")
         self.wal_path = data_dir / "P2P_CONSENSUS_WAL"
@@ -761,13 +769,16 @@ class P2PConsensusNode:
         for message in messages:
             for host, port in self.peers:
                 try:
-                    with socket.create_connection((host, port), timeout=0.25) as sock:
+                    with connect_peer(
+                        host, port, timeout=0.25, context=self.tls_context,
+                        policy=self.tls_policy,
+                    ) as sock:
                         sock.settimeout(0.5)
                         send_frame(sock, message, max_payload=MAX_FRAME)
                         ack = recv_frame(sock, max_payload=1024)
                         if ack != ACK:
                             raise ValueError("peer returned invalid Phase 19 ACK")
-                except (OSError, EOFError, TimeoutError):
+                except (OSError, EOFError, ValueError):
                     continue
 
     def _local_vote(self, round_: int, step: int, block_hash: bytes) -> bytes:
@@ -1104,10 +1115,19 @@ class P2PConsensusNode:
 
 
 class P2PServer:
-    def __init__(self, node: P2PConsensusNode, host: str, port: int) -> None:
+    def __init__(
+        self, node: P2PConsensusNode, host: str, port: int,
+        *, tls_context: ssl.SSLContext | None = None,
+    ) -> None:
+        if tls_context is None:
+            require_local_peer(host)
+        elif node.tls_policy is None:
+            raise ValueError("validator TLS listener requires a peer policy")
         self.node = node
         self.host = host
         self.port = port
+        self.tls_context = tls_context
+        self.connection_slots = threading.BoundedSemaphore(64)
         self.server_socket: socket.socket | None = None
 
     def serve_forever(self) -> None:
@@ -1123,33 +1143,54 @@ class P2PServer:
                     conn, _ = server.accept()
                 except socket.timeout:
                     continue
-                thread = threading.Thread(
-                    target=self._handle_connection,
-                    args=(conn,),
-                    daemon=True,
-                )
-                thread.start()
+                if not self.connection_slots.acquire(blocking=False):
+                    conn.close()
+                    continue
+                try:
+                    threading.Thread(
+                        target=self._serve_connection, args=(conn,), daemon=True,
+                    ).start()
+                except RuntimeError:
+                    conn.close()
+                    self.connection_slots.release()
+
+    def _serve_connection(self, conn: socket.socket) -> None:
+        try:
+            with conn:
+                conn.settimeout(2.0)
+                if self.tls_context is None:
+                    self._handle_connection(conn)
+                else:
+                    with self.tls_context.wrap_socket(conn, server_side=True) as secure:
+                        self.node.tls_policy.verify(secure)
+                        self._handle_connection(secure)
+        except (OSError, EOFError, ValueError):
+            return
+        finally:
+            self.connection_slots.release()
 
     def _handle_connection(self, conn: socket.socket) -> None:
-        with conn:
-            conn.settimeout(2.0)
-            try:
-                raw = recv_frame(conn, max_payload=MAX_FRAME)
-                if raw == STATUS_REQUEST:
-                    response = encode_status(self.node.status())
-                else:
-                    self.node.process_message(raw)
-                    response = ACK
-            except Exception as exc:
-                response = (
-                    b"FLOCKERR19"
-                    + _blob(f"{type(exc).__name__}: {exc}".encode("utf-8")[:8192])
-                )
-            send_frame(conn, response, max_payload=MAX_FRAME)
+        try:
+            raw = recv_frame(conn, max_payload=MAX_FRAME)
+            if raw == STATUS_REQUEST:
+                response = encode_status(self.node.status())
+            else:
+                self.node.process_message(raw)
+                response = ACK
+        except Exception as exc:
+            response = (
+                b"FLOCKERR19"
+                + _blob(f"{type(exc).__name__}: {exc}".encode("utf-8")[:8192])
+            )
+        send_frame(conn, response, max_payload=MAX_FRAME)
 
 
-def status_call(host: str, port: int, timeout: float = 1.0) -> P2PStatus:
-    with socket.create_connection((host, port), timeout=timeout) as sock:
+def status_call(
+    host: str, port: int, timeout: float = 1.0,
+    *, tls_context: ssl.SSLContext | None = None,
+    tls_policy: ValidatorPeerPolicy | None = None,
+) -> P2PStatus:
+    with connect_peer(host, port, timeout=timeout, context=tls_context, policy=tls_policy) as sock:
         sock.settimeout(timeout)
         send_frame(sock, STATUS_REQUEST, max_payload=MAX_FRAME)
         response = recv_frame(sock, max_payload=MAX_FRAME)
@@ -1193,13 +1234,34 @@ def main() -> None:
     parser.add_argument("--round-timeout", type=float, default=0.5)
     parser.add_argument("--validator", action="append", type=_parse_validator, required=True)
     parser.add_argument("--peer", action="append", type=_parse_peer, default=[])
+    parser.add_argument("--tls-ca", type=Path)
+    parser.add_argument("--tls-cert", type=Path)
+    parser.add_argument("--tls-key", type=Path)
+    parser.add_argument("--tls-peer-policy", type=Path)
     args = parser.parse_args()
-
+    server_tls = client_tls = tls_policy = None
+    tls_paths = (args.tls_ca, args.tls_cert, args.tls_key)
     key_hex = os.environ.get("FLOCK_DEVNET_KEY_HEX")
     if key_hex is None:
         raise SystemExit("FLOCK_DEVNET_KEY_HEX is required")
-    private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key_hex))
-    validators = ValidatorSet(args.validator)
+    try:
+        private_key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key_hex))
+        validators = ValidatorSet(args.validator)
+        if any(tls_paths) or args.tls_peer_policy:
+            if not all(tls_paths) or args.tls_peer_policy is None:
+                parser.error("--tls-ca, --tls-cert, --tls-key and --tls-peer-policy are required together")
+            server_tls, client_tls = validator_contexts(*tls_paths)
+            tls_policy = ValidatorPeerPolicy(
+                args.tls_peer_policy, {v.public_key for v in validators.validators}, tuple(args.peer),
+            )
+            tls_policy.validate_local_certificate(args.tls_cert, public_key_bytes(private_key.public_key()))
+        else:
+            require_local_peer(args.host)
+            for peer_host, _ in args.peer:
+                require_local_peer(peer_host)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
     node = P2PConsensusNode(
         data_dir=args.data_dir,
         chain_id=args.chain_id,
@@ -1209,8 +1271,10 @@ def main() -> None:
         record_raw=args.record_file.read_bytes(),
         peers=tuple(args.peer),
         round_timeout=args.round_timeout,
+        tls_context=client_tls,
+        tls_policy=tls_policy,
     )
-    server = P2PServer(node, args.host, args.port)
+    server = P2PServer(node, args.host, args.port, tls_context=server_tls)
     pacemaker = threading.Thread(target=node.pacemaker_loop, daemon=True)
     pacemaker.start()
     try:

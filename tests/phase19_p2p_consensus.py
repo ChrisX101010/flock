@@ -18,6 +18,7 @@ from tools.contract_runtime import ContractRegistry
 from tools.deployment_actions import execute_action_block
 from tools.execution_pipeline import UnifiedState
 from tools.p2p_consensus import status_call
+from tools.peer_tls import validator_contexts
 
 HOST = "127.0.0.1"
 ALICE = bytes.fromhex("11" * 32)
@@ -34,9 +35,9 @@ def limits() -> BlockLimits:
     )
 
 
-def free_port() -> int:
+def free_port(host: str = HOST) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((HOST, 0))
+        sock.bind((host, 0))
         return int(sock.getsockname()[1])
 
 
@@ -52,6 +53,8 @@ class NodeProcess:
         all_ports: list[int],
         record_path: Path,
         round_timeout: float,
+        tls_paths: tuple[Path, Path, Path, Path] | None = None,
+        hosts: tuple[str, ...] | None = None,
     ) -> None:
         self.index = index
         self.port = port
@@ -59,8 +62,11 @@ class NodeProcess:
         self.seed = seed
         self.validators = validators
         self.all_ports = all_ports
+        self.hosts = (HOST,) * len(all_ports) if hosts is None else hosts
         self.record_path = record_path
         self.round_timeout = round_timeout
+        self.tls_paths = tls_paths
+        self.tls_client = validator_contexts(*tls_paths[:3])[1] if tls_paths else None
         self.proc: subprocess.Popen[str] | None = None
 
     def start(self) -> None:
@@ -73,7 +79,7 @@ class NodeProcess:
             "-m",
             "tools.p2p_consensus",
             "--host",
-            HOST,
+            self.hosts[self.index],
             "--port",
             str(self.port),
             "--data-dir",
@@ -92,9 +98,13 @@ class NodeProcess:
                 "--validator",
                 f"{validator.public_key.hex()}:{validator.voting_power}",
             ]
-        for peer_port in self.all_ports:
-            if peer_port != self.port:
-                args += ["--peer", f"{HOST}:{peer_port}"]
+        for i, (peer_host, peer_port) in enumerate(zip(self.hosts, self.all_ports, strict=True)):
+            if i != self.index:
+                args += ["--peer", f"{peer_host}:{peer_port}"]
+        if self.tls_paths is not None:
+            ca, cert, key, policy = self.tls_paths
+            args += ["--tls-ca", str(ca), "--tls-cert", str(cert), "--tls-key", str(key),
+                     "--tls-peer-policy", str(policy)]
 
         self.proc = subprocess.Popen(
             args,
@@ -125,7 +135,8 @@ class NodeProcess:
         raise RuntimeError(f"node {self.index} not ready: {last_error}")
 
     def status(self):
-        return status_call(HOST, self.port, timeout=1.0)
+        return status_call(self.hosts[self.index], self.port, timeout=1.0,
+                           tls_context=self.tls_client)
 
     def stop(self) -> None:
         if self.proc is None:
