@@ -17,7 +17,7 @@ from tools.p2p_consensus import status_call
 from tools.peer_tls import ValidatorPeerPolicy, require_local_peer, validator_contexts
 
 
-def issue_certificate(root: Path, name: str, issuer=None):
+def issue_certificate(root: Path, name: str, issuer=None, *, host: str = HOST):
     now = datetime.now(timezone.utc)
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
@@ -47,7 +47,7 @@ def issue_certificate(root: Path, name: str, issuer=None):
     )
     if not is_ca:
         builder = builder.add_extension(
-            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(HOST))]), False,
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address(host))]), False,
         ).add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH]),
             False,
@@ -82,7 +82,7 @@ def write_policy(path, entries, peers):
     tmp.replace(path)
 
 
-def main():
+def check_certificate_policy():
     must_reject(lambda: require_local_peer("0.0.0.0"), ValueError)
     with tempfile.TemporaryDirectory(prefix="flock-phase20-") as tmp:
         root = Path(tmp)
@@ -168,6 +168,79 @@ def main():
         finally:
             for node in nodes:
                 node.stop()
+
+
+def check_rotation_with_live_quorum():
+    with tempfile.TemporaryDirectory(prefix="flock-phase20-quorum-") as tmp:
+        root = Path(tmp)
+        ca, _, issuer = issue_certificate(root, "validator-ca")
+        seeds, public_keys, validators, record, record_path = make_fixture(root)
+        hosts = tuple(f"127.0.0.{i + 1}" for i in range(len(seeds)))
+        ports = [free_port(host) for host in hosts]
+        credentials = [issue_certificate(root, f"node-{i}", issuer, host=host)[:2]
+                       for i, host in enumerate(hosts)]
+        entries = {key.hex(): [pin(cert)] for key, (cert, _) in zip(public_keys, credentials)}
+        endpoints = {f"{host}:{port}": key.hex()
+                     for host, port, key in zip(hosts, ports, public_keys)}
+        policies = [root / f"policy-{i}.json" for i in range(len(seeds))]
+
+        def distribute_policy():
+            for i, policy in enumerate(policies):
+                peers = {endpoint: key for endpoint, key in endpoints.items()
+                         if key != public_keys[i].hex()}
+                write_policy(policy, entries, peers)
+
+        def make_node(i, cert_and_key):
+            return NodeProcess(
+                index=i, port=ports[i], root=root, seed=seeds[i], validators=validators,
+                all_ports=ports, record_path=record_path, round_timeout=6.0,
+                tls_paths=(ca, *cert_and_key, policies[i]), hosts=hosts,
+            )
+
+        distribute_policy()
+        nodes = [make_node(i, cert_and_key) for i, cert_and_key in enumerate(credentials)]
+        proposer = public_keys.index(validators.proposer(0, 0).public_key)
+        rotating = next(i for i in range(len(nodes)) if i != proposer)
+        followers = [i for i in range(len(nodes)) if i not in (rotating, proposer)]
+        old_node = nodes[rotating]
+        replacement = issue_certificate(root, "replacement", issuer, host=hosts[rotating])[:2]
+        try:
+            for i in [*followers, rotating]:
+                nodes[i].start()
+            original_pids = [nodes[i].proc.pid for i in followers]
+            entries[public_keys[rotating].hex()].append(pin(replacement[0]))
+            distribute_policy()
+            old_node.stop()
+            assert old_node.proc is None
+
+            nodes[proposer].start()
+            quorum = [nodes[i] for i in [*followers, proposer]]
+            wait_until("finality with rotating validator offline", lambda: all(
+                node.status().finalized_block_hash == record.block_hash for node in quorum
+            ))
+            assert [nodes[i].proc.pid for i in followers] == original_pids
+            assert old_node.proc is None
+
+            nodes[rotating] = make_node(rotating, replacement)
+            nodes[rotating].start()
+            assert nodes[rotating].status().public_key == public_keys[rotating]
+            entries[public_keys[rotating].hex()] = [pin(replacement[0])]
+            distribute_policy()
+            old_probe = lambda: status_call(
+                hosts[proposer], ports[proposer], tls_context=old_node.tls_client,
+            )
+            must_reject(old_probe, (ssl.SSLError, EOFError, ConnectionError))
+            assert status_call(hosts[proposer], ports[proposer],
+                               tls_context=nodes[rotating].tls_client).finalized_block_hash == record.block_hash
+            print("PHASE20_FINALITY_DURING_VALIDATOR_CERTIFICATE_ROTATION=GREEN")
+        finally:
+            for node in nodes:
+                node.stop()
+
+
+def main():
+    check_certificate_policy()
+    check_rotation_with_live_quorum()
 
 
 if __name__ == "__main__":
